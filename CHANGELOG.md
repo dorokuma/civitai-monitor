@@ -2,6 +2,14 @@
 
 This file follows the [Keep a Changelog](https://keepachangelog.com/) format, and version numbers follow [SemVer](https://semver.org/).
 
+## [1.8.2] - 2026-12-10
+
+### Fixed
+- **Release version sync & regression guard**: updated `VERSION` (`1.8.2`) to stay aligned with the latest release and added a regression test in `tests/test_cli_smoke.py` enforcing exact parity between `VERSION` and the latest `CHANGELOG.md` release heading.
+
+### Changed
+- **Bilingual README overhaul & accuracy alignment**: restructured `README.md` and `README.zh-CN.md` for human readers and aligned documented video size limits, Telegram bot commands, systemd service configuration, and cross-section operational details with the codebase.
+
 ## [1.8.1] - 2026-11-27
 
 ### Changed
