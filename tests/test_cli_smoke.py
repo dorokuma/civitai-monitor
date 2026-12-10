@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -101,3 +102,13 @@ def test_civitai_bot_import_from_outside_cwd(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+
+def test_version_file_matches_latest_changelog_release() -> None:
+    version = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    match = re.search(r"^## \[(\d+\.\d+\.\d+)\](?:\s+-|\s*$)", changelog, re.MULTILINE)
+    assert match is not None, "No formal '## [X.Y.Z]' release heading found in CHANGELOG.md"
+    assert version == match.group(1), (
+        f"VERSION ({version!r}) out of sync with latest CHANGELOG.md release ({match.group(1)!r})"
+    )
