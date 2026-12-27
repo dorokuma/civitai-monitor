@@ -2,6 +2,30 @@
 
 This file follows the [Keep a Changelog](https://keepachangelog.com/) format, and version numbers follow [SemVer](https://semver.org/).
 
+## [1.9.0] - 2026-12-27
+
+### Added
+- **Chat-scoped SHA-256 content-hash deduplication**: prevent duplicate Telegram
+  pushes when a creator deletes a post and re-uploads byte-identical images or
+  videos under brand-new Civitai image IDs. Raw downloaded files are stream-hashed
+  with SHA-256 before compression (in stateful mode) and tracked in
+  `pushed_hashes_<chat_id>.json` under the shared `.pushed.lock` with the same
+  fail-closed read contract as `pushed_chat_<chat_id>.json`. Confirmed duplicates
+  are retired into both ID ledgers before compression (0 compression CPU, 0
+  Telegram POSTs).
+- **Crash-safe 3-ledger claim/rollback & in-flight deferral**: `claim_push_slot`
+  writes `pushed_hashes` (pending) → `pushed_chat` → `pushed_ids` and
+  `rollback_push_slot` removes `pushed_hashes` → `pushed_ids` → `pushed_chat`
+  with symmetric revert on sibling write failures. Competing IDs sharing an
+  actively in-flight content hash defer instead of retiring prematurely;
+  terminal non-rollback outcomes promote the hash via `commit_push_slot_hash`,
+  and dangling hashes whose owner is absent from `pushed_chat` self-heal.
+- **`monitor.py --backfill-hashes` CLI**: safely seeds
+  `pushed_hashes_<chat_id>.json` from already-pushed non-empty cached media in
+  `downloads/` (images in root, videos in `videos/`; skips symlinks and
+  unpushed files; re-verifies live `pushed_chat` IDs under `.pushed.lock` and
+  heals dangling hash owners).
+
 ## [1.8.2] - 2026-12-10
 
 ### Fixed
