@@ -24,7 +24,11 @@ from state_store import (
     StateWriteError,
     absorb_legacy_push_states,
     adopt_stale_inflight,
+    backfill_pushed_hashes_from_downloads,
     claim_push_slot,
+    commit_push_slot_hash,
+    compute_file_sha256,
+    load_chat_pushed_hashes,
     load_chat_pushed_ids,
     load_pending_map,
     load_push_timestamps,
@@ -33,6 +37,7 @@ from state_store import (
     mark_pending,
     pushed_chat_file,
     pushed_file_for_user,
+    pushed_hashes_file,
     rollback_push_slot,
     save_pushed_ids,
 )
@@ -755,3 +760,374 @@ class TestCrossSubscriberConvergesFirstPage:
         # tg2's own ledger stays empty: the fix only feeds the in-memory
         # bound, it never claims ownership of tg1's pushes.
         assert load_pushed_ids(tmp_path, "tg2", "alice") == set()
+
+
+# ===========================================================================
+# Content-hash (SHA-256) dedup: delete-and-reupload under new Civitai ID
+# ===========================================================================
+
+
+class TestContentHashDedup:
+    """P0 regression + branch + Oracle adversarial probes for SHA-256 dedup."""
+
+    def test_reupload_same_video_new_id_skipped_and_retired(
+        self, tmp_path, monkeypatch, amo_api,
+    ):
+        """Regression (Darksidewalker 2026-12-24): deleting a post and
+        re-uploading identical raw bytes under a new Civitai ID must send 0
+        Telegram POSTs, skip compression, retire the new ID so future scans
+        do not re-download, and still allow genuinely distinct content."""
+        from state_store import load_push_history
+
+        payload_a = b"FAKE-MP4-BYTES-VIDEO-A" * 64
+        payload_b = b"FAKE-MP4-BYTES-VIDEO-B" * 64
+        payloads = {
+            "https://cdn.example/a1.mp4": payload_a,
+            "https://cdn.example/a2.mp4": payload_a,  # byte-identical re-upload
+            "https://cdn.example/b1.mp4": payload_b,
+        }
+
+        def fake_dl_video(url, save_path, max_size_mb=1024):
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            save_path.write_bytes(payloads[url])
+            return m.DownloadResult(True)
+
+        prepare_calls: list[str] = []
+        orig_prepare = m.prepare_media_for_upload
+
+        def spy_prepare(files, compress=None):
+            prepare_calls.append(files[0].name)
+            return orig_prepare(files, compress)
+
+        monkeypatch.setattr(m, "download_video", fake_dl_video)
+        monkeypatch.setattr(m, "prepare_media_for_upload", spy_prepare)
+
+        pushed: set[int] = set()
+        common = {
+            "size_suffixes": [], "output_dir": tmp_path, "bot_token": BOT_TOKEN_AMO,
+            "chat_id": CHAT_AMO, "video_enabled": True, "max_video_size_mb": 100,
+            "pushed_ids": pushed, "pushed_dir": tmp_path, "tg_id": "tg1",
+        }
+
+        # 1. Original upload pushes normally and commits SHA-256 -> 153162958.
+        ok1 = m.process_and_push(
+            {"id": 153162958, "type": "video", "url": "https://cdn.example/a1.mp4"},
+            "Darksidewalker", **common,
+        )
+        assert ok1 is True
+        assert amo_api.posts == 1
+
+        # 2. Identical bytes under a brand-new Civitai ID: skipped before
+        #    compression with 0 Telegram POSTs, new ID retired on disk & mem.
+        ok2 = m.process_and_push(
+            {"id": 153197376, "type": "video", "url": "https://cdn.example/a2.mp4"},
+            "Darksidewalker", **common,
+        )
+        assert ok2 is False
+        assert amo_api.posts == 1
+        assert prepare_calls == ["153162958.mp4"]
+        assert 153197376 in pushed
+        assert 153197376 in load_chat_pushed_ids(tmp_path, CHAT_AMO)
+        assert 153197376 in load_pushed_ids(tmp_path, "tg1", "Darksidewalker")
+        assert load_push_history(tmp_path, "tg1", "Darksidewalker").keys() == {153162958}
+
+        sha_a = compute_file_sha256(tmp_path / "videos" / "153162958.mp4")
+        assert load_chat_pushed_hashes(tmp_path, CHAT_AMO)[sha_a] == 153162958
+        raw_disk = json.loads(pushed_hashes_file(tmp_path, CHAT_AMO).read_text())
+        assert raw_disk[sha_a] == 153162958  # promoted from pending to int
+
+        # 3. Distinct bytes still push normally.
+        ok3 = m.process_and_push(
+            {"id": 153197377, "type": "video", "url": "https://cdn.example/b1.mp4"},
+            "Darksidewalker", **common,
+        )
+        assert ok3 is True
+        assert amo_api.posts == 2
+
+    def test_dangling_hash_heals_and_inflight_deferral_survives_owner_rollback(
+        self, tmp_path,
+    ):
+        """Oracle Probes #1 & #2:
+        (1) Dangling hash whose owner is absent from chat ledger self-heals on
+            claim instead of permanently bricking the content.
+        (2) While owner 10's claim is actively pending (in-flight), duplicate
+            11 defers (returns False) WITHOUT retiring 11 into ID ledgers; if
+            owner 10 rolls back (DEFINITELY_NOT_SENT), 11 can still claim and
+            deliver. Once owner commits, duplicates retire into both ID ledgers.
+        (3) Foreign item_id rollback cannot delete another owner's hash."""
+        digest = "a" * 64
+
+        # Probe #1: pre-seed dangling hash with owner 10 absent from chat ledger.
+        hp = pushed_hashes_file(tmp_path, CHAT_AMO)
+        hp.write_text(json.dumps({digest: 10}), encoding="utf-8")
+        assert claim_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 10, content_hash=digest,
+        ) is True
+        assert load_chat_pushed_hashes(tmp_path, CHAT_AMO) == {digest: 10}
+
+        # Probe #2a: while 10 is pending (in-flight), 11 defers without retiring.
+        assert claim_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 11, content_hash=digest,
+        ) is False
+        assert 11 not in load_chat_pushed_ids(tmp_path, CHAT_AMO)
+        assert 11 not in load_pushed_ids(tmp_path, "tg1", "alice")
+
+        # Probe #3: foreign rollback must NOT evict 10's hash.
+        rollback_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 99, content_hash=digest,
+        )
+        assert load_chat_pushed_hashes(tmp_path, CHAT_AMO) == {digest: 10}
+
+        # Probe #2b: owner 10 rolls back -> 11 is unblocked and claims cleanly.
+        rollback_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 10, content_hash=digest,
+        )
+        assert load_chat_pushed_hashes(tmp_path, CHAT_AMO) == {}
+        assert 10 not in load_chat_pushed_ids(tmp_path, CHAT_AMO)
+        assert claim_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 11, content_hash=digest,
+        ) is True
+
+        # Probe #2c: after commit, duplicate 12 returns False AND retires.
+        commit_push_slot_hash(tmp_path, CHAT_AMO, 11, digest)
+        assert claim_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 12, content_hash=digest,
+        ) is False
+        assert 12 in load_chat_pushed_ids(tmp_path, CHAT_AMO)
+        assert 12 in load_pushed_ids(tmp_path, "tg1", "alice")
+
+    def test_uncertain_outcome_keeps_content_hash_blocking_reupload(
+        self, tmp_path, monkeypatch, amo_api,
+    ):
+        """UNCERTAIN_NO_ROLLBACK (ReadTimeout) commits the content hash so a
+        re-upload under a new ID sends 0 POSTs and retires immediately."""
+        amo_api.media_exc = [requests.ReadTimeout("read timed out")]
+        body = b"uncertain-image-bytes"
+
+        def fake_dl(_url, save_path, timeout=120):
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            save_path.write_bytes(body)
+            return m.DownloadResult(True)
+
+        monkeypatch.setattr(m, "download_image", fake_dl)
+        pushed: set[int] = set()
+        common = {
+            "size_suffixes": [], "output_dir": tmp_path, "bot_token": BOT_TOKEN_AMO,
+            "chat_id": CHAT_AMO, "video_enabled": False, "max_video_size_mb": 10,
+            "pushed_ids": pushed, "pushed_dir": tmp_path, "tg_id": "tg1",
+        }
+        assert m.process_and_push({"id": 201, "url": "https://x/1.jpeg"}, "alice", **common) is False
+        assert amo_api.posts == 1
+
+        # Second upload of identical bytes with a new ID must send 0 POSTs.
+        assert m.process_and_push({"id": 202, "url": "https://x/2.jpeg"}, "alice", **common) is False
+        assert amo_api.posts == 1
+        assert 202 in load_chat_pushed_ids(tmp_path, CHAT_AMO)
+
+    def test_corrupt_or_malformed_hash_ledger_fails_closed_zero_posts(
+        self, tmp_path, monkeypatch, amo_api,
+    ):
+        """Both corrupt JSON and syntactically valid JSON with bad hash key or
+        bool value raise StateReadError and send 0 POSTs without touching disk."""
+        hp = pushed_hashes_file(tmp_path, CHAT_AMO)
+
+        def fake_dl(_url, save_path, timeout=120):
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            save_path.write_bytes(b"real-bytes")
+            return m.DownloadResult(True)
+
+        monkeypatch.setattr(m, "download_image", fake_dl)
+        for bad_payload in (
+            '{broken-json',
+            '{"not-a-sha256": 1}',
+            json.dumps({"a" * 64: True}),
+            json.dumps({"a" * 64: {"id": 1, "pending": True}}),  # missing ts
+        ):
+            hp.write_text(bad_payload, encoding="utf-8")
+            with pytest.raises(StateReadError):
+                m.process_and_push(
+                    {"id": 301, "url": "https://x/301.jpeg"}, "alice",
+                    size_suffixes=[], output_dir=tmp_path, bot_token=BOT_TOKEN_AMO,
+                    chat_id=CHAT_AMO, video_enabled=False, max_video_size_mb=10,
+                    pushed_ids=set(), pushed_dir=tmp_path, tg_id="tg1",
+                )
+            assert amo_api.posts == 0
+            assert hp.read_text(encoding="utf-8") == bad_payload
+
+    def test_claim_and_rollback_write_order_and_atomic_revert(
+        self, tmp_path, monkeypatch,
+    ):
+        """Claim writes hash→chat→user (reverting hash+chat if user fails);
+        rollback deletes hash→user→chat (restoring hash+user if chat fails)."""
+        import state_store as ss
+
+        digest = "b" * 64
+        hp = pushed_hashes_file(tmp_path, CHAT_AMO)
+        cp = pushed_chat_file(tmp_path, CHAT_AMO)
+        up = pushed_file_for_user(tmp_path, "tg1", "alice")
+        real_write = ss._atomic_write
+
+        # 1. Fail user write on claim -> hash & chat both reverted cleanly.
+        def fail_user_write(path, text):
+            if path == up:
+                raise StateWriteError("ENOSPC on user ledger")
+            return real_write(path, text)
+
+        monkeypatch.setattr(ss, "_atomic_write", fail_user_write)
+        with pytest.raises(StateWriteError):
+            claim_push_slot(
+                tmp_path, CHAT_AMO, "tg1", "alice", 50, content_hash=digest,
+            )
+        assert not hp.exists()
+        assert not cp.exists()
+        assert not up.exists()
+
+        # 2. Record exact write order on healthy claim + rollback, then verify
+        #    chat write failure on rollback restores both hash and user.
+        order: list[str] = []
+
+        def spy_write(path, text):
+            order.append(path.name.split("_")[1])
+            return real_write(path, text)
+
+        monkeypatch.setattr(ss, "_atomic_write", spy_write)
+        assert claim_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 50, content_hash=digest,
+        ) is True
+        # Claim wrote hashes before chat & ids.
+        assert order[-3:] == ["hashes", "chat", "ids"]
+
+        def fail_chat_on_rollback(path, text):
+            if path == cp:
+                raise StateWriteError("ENOSPC on chat rollback")
+            return real_write(path, text)
+
+        monkeypatch.setattr(ss, "_atomic_write", fail_chat_on_rollback)
+        with pytest.raises(StateWriteError):
+            rollback_push_slot(
+                tmp_path, CHAT_AMO, "tg1", "alice", 50, content_hash=digest,
+            )
+        assert 50 in load_chat_pushed_ids(tmp_path, CHAT_AMO)
+        assert 50 in load_pushed_ids(tmp_path, "tg1", "alice")
+        assert load_chat_pushed_hashes(tmp_path, CHAT_AMO) == {digest: 50}
+
+        # Healthy rollback deletes hashes FIRST, then ids, then chat.
+        order.clear()
+        monkeypatch.setattr(ss, "_atomic_write", spy_write)
+        rollback_push_slot(
+            tmp_path, CHAT_AMO, "tg1", "alice", 50, content_hash=digest,
+        )
+        assert order == ["hashes", "ids", "chat"]
+
+    def test_backfill_seeds_only_pushed_nonempty_non_symlink_media(
+        self, tmp_path,
+    ):
+        """Backfill hashes pushed images (root) and videos (videos/), skips
+        unpushed/0-byte/tmp/symlink/wrong-dir files, keeps earliest item_id on
+        duplicates, and is idempotent."""
+        pushed_dir = tmp_path / "seen_ids"
+        dl_dir = tmp_path / "downloads"
+        (dl_dir / "videos").mkdir(parents=True)
+        outside = tmp_path / "secret.jpeg"
+        outside.write_bytes(b"outside-secret")
+
+        for iid in (100, 200, 300, 400):
+            assert claim_push_slot(pushed_dir, CHAT_AMO, "tg1", "alice", iid) is True
+
+        (dl_dir / "videos" / "100.mp4").write_bytes(b"dup-video")
+        (dl_dir / "videos" / "200.mp4").write_bytes(b"dup-video")
+        (dl_dir / "300.jpeg").write_bytes(b"unique-img")
+        (dl_dir / "400.jpeg").symlink_to(outside)  # symlink must be skipped
+        (dl_dir / "100.mp4").write_bytes(b"wrong-dir-video")  # video in root skipped
+        (dl_dir / "999.jpeg").write_bytes(b"unpushed-must-skip")
+        (dl_dir / "100.compressed.mp4").write_bytes(b"compressed-artifact")
+        (dl_dir / "videos" / "300.mp4").write_bytes(b"")  # 0-byte
+
+        scanned, added = backfill_pushed_hashes_from_downloads(
+            pushed_dir, CHAT_AMO, dl_dir,
+        )
+        assert (scanned, added) == (3, 2)
+        hmap = load_chat_pushed_hashes(pushed_dir, CHAT_AMO)
+        assert hmap[compute_file_sha256(dl_dir / "videos" / "100.mp4")] == 100
+        assert hmap[compute_file_sha256(dl_dir / "300.jpeg")] == 300
+        assert compute_file_sha256(outside) not in hmap
+        assert compute_file_sha256(dl_dir / "999.jpeg") not in hmap
+
+        # Idempotent second run adds 0.
+        assert backfill_pushed_hashes_from_downloads(pushed_dir, CHAT_AMO, dl_dir) == (3, 0)
+
+    def test_concurrent_claims_same_content_hash_strictly_one_wins(
+        self, tmp_path,
+    ):
+        """Concurrency race (5 rounds x 8 threads): 8 distinct item IDs with
+        identical content_hash race claim_push_slot; strictly 1 wins each round,
+        the 7 deferred losers are NOT prematurely retired while pending, and
+        after the winner commits, every loser retires cleanly with 0 wins."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        for round_idx in range(5):
+            round_dir = tmp_path / f"r{round_idx}"
+            digest = f"{round_idx:064x}"
+            barrier = threading.Barrier(8)
+            iids = [1000 + round_idx * 10 + i for i in range(8)]
+
+            def worker(iid: int, _b=barrier, _d=round_dir, _h=digest) -> tuple[int, bool]:
+                _b.wait()
+                return iid, claim_push_slot(
+                    _d, CHAT_AMO, "tg1", "alice", iid, content_hash=_h,
+                )
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                outcomes = list(pool.map(worker, iids))
+
+            winners = [iid for iid, ok in outcomes if ok]
+            assert len(winners) == 1
+            winner = winners[0]
+            assert load_chat_pushed_hashes(round_dir, CHAT_AMO) == {digest: winner}
+            # Losers were deferred while winner was pending (not prematurely retired).
+            assert load_chat_pushed_ids(round_dir, CHAT_AMO) == {winner}
+
+            # Once winner commits, every loser retires cleanly on next attempt.
+            commit_push_slot_hash(round_dir, CHAT_AMO, winner, digest)
+            for iid in iids:
+                assert claim_push_slot(
+                    round_dir, CHAT_AMO, "tg1", "alice", iid, content_hash=digest,
+                ) is False
+            assert load_chat_pushed_ids(round_dir, CHAT_AMO) == set(iids)
+            assert load_pushed_ids(round_dir, "tg1", "alice") == set(iids)
+
+    def test_backfill_replaces_dangling_pending_owner_and_blocks_reupload(
+        self, tmp_path,
+    ):
+        """Oracle R2 probe: a crash between hash-write and chat-write leaves a
+        dangling pending entry (owner 10 not in pushed_chat). Backfill must
+        replace it with live pushed owner 100 so a re-upload 200 is blocked."""
+        pushed_dir = tmp_path / "seen_ids"
+        dl_dir = tmp_path / "downloads"
+        (dl_dir / "videos").mkdir(parents=True)
+
+        assert claim_push_slot(pushed_dir, CHAT_AMO, "tg1", "alice", 100) is True
+        payload = b"REAL-VIDEO-ALREADY-PUSHED-BEFORE-UPGRADE"
+        (dl_dir / "videos" / "100.mp4").write_bytes(payload)
+        sha = compute_file_sha256(dl_dir / "videos" / "100.mp4")
+
+        # Simulate crash residue: dangling pending entry for owner 10 not in chat.
+        hp = pushed_hashes_file(pushed_dir, CHAT_AMO)
+        hp.write_text(
+            json.dumps({sha: {"id": 10, "pending": True, "ts": time.time()}}),
+            encoding="utf-8",
+        )
+        assert 10 not in load_chat_pushed_ids(pushed_dir, CHAT_AMO)
+
+        scanned, added = backfill_pushed_hashes_from_downloads(
+            pushed_dir, CHAT_AMO, dl_dir,
+        )
+        assert (scanned, added) == (1, 1)
+        assert load_chat_pushed_hashes(pushed_dir, CHAT_AMO)[sha] == 100
+
+        # Re-upload under new ID 200 MUST be blocked (0 POSTs) and retired.
+        assert claim_push_slot(
+            pushed_dir, CHAT_AMO, "tg1", "alice", 200, content_hash=sha,
+        ) is False
+        assert 200 in load_chat_pushed_ids(pushed_dir, CHAT_AMO)

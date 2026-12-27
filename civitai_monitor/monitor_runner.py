@@ -41,7 +41,11 @@ from config_io import (
 )
 from media_compress import CompressSettings
 from state_store import (
+    StateReadError,
     StateWriteError,
+)
+from state_store import (
+    backfill_pushed_hashes_from_downloads as _default_backfill_pushed_hashes_from_downloads,
 )
 from state_store import (
     load_seen_ids as _default_load_seen_ids,
@@ -362,6 +366,12 @@ def run_monitor_main(*, mod: ModuleType | None = None) -> None:
     clear_status_fn = mod_attr(mod, "monitor", "_clear_status", _clear_status)
     queue_fn = mod_attr(mod, "monitor", "_process_creator_queue", _process_creator_queue)
     cleanup_fn = mod_attr(mod, "monitor", "cleanup_old_caches", _default_cleanup_old_caches)
+    backfill_hashes_fn = mod_attr(
+        mod,
+        "monitor",
+        "backfill_pushed_hashes_from_downloads",
+        _default_backfill_pushed_hashes_from_downloads,
+    )
 
     if acquire_lock_fn() is None:
         log.warning("Another monitor process is already running - skipping this cron tick")
@@ -371,6 +381,11 @@ def run_monitor_main(*, mod: ModuleType | None = None) -> None:
     parser.add_argument("--config", type=str, help="Path to config.yaml (default: auto-search)")
     parser.add_argument("--mode", type=str, choices=["incremental", "full", "reconcile"], help="Override scan mode")
     parser.add_argument("--user", type=str, help="Process only this Civitai username")
+    parser.add_argument(
+        "--backfill-hashes",
+        action="store_true",
+        help="Seed content-hash dedup ledger from already-pushed cached downloads and exit",
+    )
     args = parser.parse_args()
 
     cfg = load_config_fn(Path(args.config) if args.config else None)
@@ -392,6 +407,23 @@ def run_monitor_main(*, mod: ModuleType | None = None) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     seen_dir = data_dir / DATA_DIR_NAME
     seen_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.backfill_hashes:
+        if not cfg.telegram.chat_id:
+            log.error("Cannot backfill content hashes: telegram.chat_id is empty")
+            sys.exit(1)
+        try:
+            scanned, added = backfill_hashes_fn(
+                seen_dir, cfg.telegram.chat_id, output_dir,
+            )
+        except (StateReadError, StateWriteError) as e:
+            log.error("Content-hash backfill failed: %s", e)
+            sys.exit(1)
+        log.info(
+            "Backfilled content-hash ledger for chat %s: scanned=%d added=%d",
+            cfg.telegram.chat_id, scanned, added,
+        )
+        return
 
     subs = cfg.subscriptions or {}
     if not subs:

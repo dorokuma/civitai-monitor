@@ -104,10 +104,13 @@ from state_store import (
     StateWriteError,  # noqa: F401
     absorb_legacy_push_states,  # noqa: F401
     adopt_stale_inflight,  # noqa: F401
+    backfill_pushed_hashes_from_downloads,  # noqa: F401
     claim_backlog_truncation_alert,  # noqa: F401
     claim_push_slot,  # noqa: F401
     clear_inflight,  # noqa: F401
     clear_pending,  # noqa: F401
+    commit_push_slot_hash,  # noqa: F401
+    compute_file_sha256,  # noqa: F401
     load_chat_pushed_ids,  # noqa: F401
     load_pending_map,  # noqa: F401
     load_push_timestamps,  # noqa: F401
@@ -117,6 +120,7 @@ from state_store import (
     mark_pending,  # noqa: F401
     pushed_file_for_user,  # noqa: F401
     record_push_history,  # noqa: F401
+    retire_duplicate_content_if_seen,  # noqa: F401
     rollback_backlog_truncation_alert,  # noqa: F401
     rollback_push_slot,  # noqa: F401
     save_pushed_ids,  # noqa: F401
@@ -220,11 +224,12 @@ def _finalize_send_outcome(
     pushed_dir: Path | None,
     tg_id: str | None,
     chat_id: str | None = None,
+    content_hash: str | None = None,
 ) -> bool:
     return _push._finalize_send_outcome(
         outcome, item_id, username,
         pushed_ids=pushed_ids, pushed_dir=pushed_dir, tg_id=tg_id,
-        chat_id=chat_id, mod=_self(),
+        chat_id=chat_id, content_hash=content_hash, mod=_self(),
     )
 
 

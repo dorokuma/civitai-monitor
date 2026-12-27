@@ -11,6 +11,11 @@ State files live in the per-install data directory:
                                         chat: an ID in here must NEVER be sent
                                         to that chat again, regardless of which
                                         (tg_id, username) pair is processing it.
+  pushed_hashes_{safe_chat_id}.json   — GLOBAL content-hash (SHA-256) dedup
+                                        ledger keyed by target chat: prevents
+                                        duplicate pushes when a creator deletes
+                                        and re-uploads identical raw bytes under
+                                        a brand-new Civitai image ID.
   .pushed.lock                        — shared FileLock for every pushed-ledger
                                         atomic primitive.
 
@@ -22,6 +27,7 @@ empty is exactly how duplicate pushes happen.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -159,6 +165,136 @@ def _read_int_set_strict(path: Path) -> set[int]:
         ) from e
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_HASH_CHUNK_BYTES = 1024 * 1024
+# Pending (in-flight) content-hash claims block duplicate sends immediately
+# without prematurely retiring competing item_ids while the owner upload could
+# still DEFINITELY_NOT_SENT roll back. Worst-case single send duration is
+# 3x pre-flight 429 waits (3 * 61s = 183s) + video connect/read (10 + 600s)
+# = ~793s < 900s. After this grace window, an uncommitted pending entry
+# (e.g. SIGKILL mid-send) is treated as terminal so competing IDs retire
+# instead of looping forever.
+_HASH_PENDING_GRACE_SECONDS = 900.0
+_BACKFILL_IMAGE_EXTS = frozenset({".jpeg", ".jpg", ".png", ".webp", ".gif"})
+_BACKFILL_VIDEO_EXTS = frozenset({".mp4", ".webm", ".mov"})
+
+# On-disk hash ledger value: committed int item_id, or active in-flight dict
+# {"id": int, "pending": True, "ts": float}.
+HashEntry = int | dict[str, Any]
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Stream-hash ``path`` with SHA-256 and return lowercase 64-char hex.
+
+    Reads in 1 MiB chunks so large videos stay O(1) in memory. Propagates
+    ``OSError`` so callers treat unreadable/missing files fail-closed.
+    """
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(_HASH_CHUNK_BYTES):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _normalize_content_hash(content_hash: str) -> str:
+    """Validate and normalize a SHA-256 hex digest."""
+    if not isinstance(content_hash, str):
+        raise TypeError(f"Invalid SHA-256 digest type: {type(content_hash).__name__}")
+    norm = content_hash.lower()
+    if not _SHA256_HEX_RE.match(norm):
+        raise ValueError(f"Invalid SHA-256 hex digest: {content_hash!r}")
+    return norm
+
+
+def _parse_hash_entry(entry: HashEntry) -> tuple[int, bool, float]:
+    """Return ``(owner_id, is_pending, pending_ts)`` for a validated entry."""
+    if isinstance(entry, int):
+        return entry, False, 0.0
+    return int(entry["id"]), bool(entry.get("pending", False)), float(entry.get("ts", 0.0))
+
+
+def _is_active_pending_hash(entry: HashEntry, now: float | None = None) -> bool:
+    """True when ``entry`` is an in-flight claim still within the grace window."""
+    _owner_id, is_pending, ts = _parse_hash_entry(entry)
+    if not is_pending:
+        return False
+    cur = time.time() if now is None else now
+    return (cur - ts) < _HASH_PENDING_GRACE_SECONDS
+
+
+def _read_hash_map_strict(path: Path) -> dict[str, HashEntry]:
+    """Read a JSON object mapping sha256_hex -> committed id or pending entry — FAIL-CLOSED.
+
+    Missing file → empty dict. Corrupt / unreadable / malformed file raises
+    ``StateReadError`` immediately (never silently falls back to empty).
+    """
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text())
+        if not isinstance(raw, dict):
+            raise TypeError(
+                f"expected JSON object, got {type(raw).__name__}"
+            )
+        out: dict[str, HashEntry] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not _SHA256_HEX_RE.match(k):
+                raise ValueError(f"invalid SHA-256 key {k!r}")
+            if not isinstance(v, bool) and isinstance(v, int):
+                out[k] = v
+            elif isinstance(v, dict):
+                vid = v.get("id")
+                vpending = v.get("pending")
+                if "ts" not in v:
+                    raise ValueError(f"missing pending ts for hash {k[:16]}")
+                vts = v["ts"]
+                if isinstance(vid, bool) or not isinstance(vid, int):
+                    raise TypeError(f"invalid pending id {vid!r} for hash {k[:16]}")
+                if not isinstance(vpending, bool):
+                    raise TypeError(f"invalid pending flag {vpending!r} for hash {k[:16]}")
+                if isinstance(vts, bool) or not isinstance(vts, (int, float)):
+                    raise TypeError(f"invalid pending ts {vts!r} for hash {k[:16]}")
+                out[k] = {"id": vid, "pending": vpending, "ts": float(vts)} if vpending else vid
+            else:
+                raise TypeError(
+                    f"invalid entry {v!r} for hash {k[:16]}"
+                )
+        return out
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+        raise StateReadError(
+            f"Unreadable content-hash ledger {path}: {type(e).__name__}: {e} "
+            "(fail-closed: NOT falling back to an empty map)"
+        ) from e
+
+
+def _revert_file_state(
+    path: Path,
+    existed: bool,
+    prev_text: str | None,
+    *,
+    label: str,
+) -> None:
+    """Best-effort restore of a ledger file after a sibling write failure."""
+    if not existed:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as revert_err:
+            log.error(
+                "Could not remove newly created %s (%s): %s",
+                label, path.name, revert_err,
+            )
+        return
+    if prev_text is None:
+        return
+    try:
+        _atomic_write(path, prev_text)
+    except StateWriteError as revert_err:
+        log.error(
+            "Could not revert %s (%s): %s",
+            label, path.name, revert_err,
+        )
+
+
 def seen_file_for_user(seen_dir: Path, tg_id: str, username: str) -> Path:
     """Get the per-user seen IDs file path.
 
@@ -242,6 +378,12 @@ def pushed_chat_file(pushed_dir: Path, chat_id: str) -> Path:
     """
     pushed_dir.mkdir(parents=True, exist_ok=True)
     return pushed_dir / f"pushed_chat_{_safe_chat_token(chat_id)}.json"
+
+
+def pushed_hashes_file(pushed_dir: Path, chat_id: str) -> Path:
+    """Global per-target-chat content-hash (SHA-256) dedup ledger path."""
+    pushed_dir.mkdir(parents=True, exist_ok=True)
+    return pushed_dir / f"pushed_hashes_{_safe_chat_token(chat_id)}.json"
 
 
 def load_pushed_ids(pushed_dir: Path, tg_id: str, username: str) -> set[int]:
@@ -348,6 +490,29 @@ def load_chat_pushed_ids(pushed_dir: Path, chat_id: str) -> set[int]:
                 )
 
 
+def load_chat_pushed_hashes(pushed_dir: Path, chat_id: str) -> dict[str, int]:
+    """Load the global per-chat SHA-256 content-hash ledger — FAIL-CLOSED.
+
+    Returns ``{sha256_hex: owner_item_id}`` (covering both committed and
+    in-flight pending entries).
+    """
+    hash_path = pushed_hashes_file(pushed_dir, chat_id)
+    lock_path = _save_lock_path(pushed_dir, name="pushed")
+    for attempt in range(3):
+        try:
+            with FileLock(str(lock_path), timeout=10):
+                raw = _read_hash_map_strict(hash_path)
+                return {k: _parse_hash_entry(v)[0] for k, v in raw.items()}
+        except Timeout:
+            if attempt < 2:
+                time.sleep(2)
+            else:
+                raise StateWriteError(
+                    f"Timeout loading content-hash ledger for chat {chat_id} "
+                    f"after 3 attempts (lock: {lock_path})"
+                )
+
+
 def save_pushed_ids(pushed_dir: Path, tg_id: str, username: str, ids: set[int]) -> None:
     """Persist pushed IDs, merging with any on-disk set under the lock.
 
@@ -387,27 +552,68 @@ def save_pushed_ids(pushed_dir: Path, tg_id: str, username: str, ids: set[int]) 
 # ---------------------------------------------------------------------------
 
 
-def claim_push_slot(
+def _record_id_pair_locked(
+    chat_path: Path,
+    user_path: Path,
+    *,
+    chat_path_existed: bool,
+    chat_ids: set[int],
+    user_ids: set[int],
+    item_id: int,
+) -> tuple[str, str]:
+    """Write ``item_id`` to both chat and user ledgers (caller holds .pushed.lock).
+
+    Returns ``(prev_chat_text, prev_user_text)`` for downstream rollback if a
+    sibling write fails. Reverts ``chat_path`` if ``user_path`` fails.
+    """
+    prev_chat_text = json.dumps(sorted(chat_ids), indent=2)
+    prev_user_text = json.dumps(sorted(user_ids), indent=2)
+    _atomic_write(chat_path, json.dumps(sorted(chat_ids | {item_id}), indent=2))
+    try:
+        _atomic_write(
+            user_path, json.dumps(sorted(user_ids | {item_id}), indent=2)
+        )
+    except StateWriteError:
+        _revert_file_state(
+            chat_path, chat_path_existed, prev_chat_text,
+            label=f"chat-ledger claim for id={item_id}",
+        )
+        raise
+    return prev_chat_text, prev_user_text
+
+
+def retire_duplicate_content_if_seen(
     pushed_dir: Path,
     chat_id: str,
     tg_id: str,
     username: str,
     item_id: int,
-) -> bool:
-    """Atomically claim ``item_id`` for ``chat_id`` under .pushed.lock.
+    content_hash: str,
+) -> tuple[bool, bool]:
+    """Atomically check/retire ``item_id`` BEFORE compression if already seen/duplicate.
 
-    Checks BOTH the global chat ledger and the per-(tg_id, username) ledger
-    inside the same critical section: if either already contains ``item_id``
-    the claim is refused (``False`` — skip the send entirely, 0 POSTs).
-    Otherwise the ID is written to BOTH ledgers (chat ledger first, then the
-    per-user one, rolling the chat entry back if the second write fails) and
-    ``True`` is returned — the caller may now make its single send attempt.
+    Returns ``(should_skip, retired_in_id_ledgers)`` under ``.pushed.lock``:
+    - ``(True, True)``: ``item_id`` is already in an ID ledger, OR
+      ``content_hash`` belongs to a committed/stale owner still present in
+      ``pushed_chat`` — ``item_id`` is written into both ID ledgers so future
+      scans skip it without re-downloading.
+    - ``(True, False)``: ``content_hash`` belongs to an active in-flight
+      ``pending`` owner (still within ``_HASH_PENDING_GRACE_SECONDS`` and
+      present in ``pushed_chat``) — skip sending now (0 POSTs) WITHOUT
+      retiring ``item_id``, so if the owner rolls back on
+      ``DEFINITELY_NOT_SENT``, ``item_id`` remains eligible on the next scan.
+    - ``(False, False)``: ``content_hash`` is unseen, OR is an orphaned/dangling
+      hash whose owner is absent from ``pushed_chat`` — touch nothing on disk
+      so the caller compresses outside the lock and heals/claims in
+      ``claim_push_slot``.
 
-    Fail-closed: ``StateReadError`` when any existing ledger is corrupt;
-    ``StateWriteError`` on lock timeout or disk failure. Never swallows.
+    Fail-closed: raises ``StateReadError`` on any corrupt ledger and
+    ``StateWriteError`` on lock timeout or disk error.
     """
+    norm_hash = _normalize_content_hash(content_hash)
     chat_path = pushed_chat_file(pushed_dir, chat_id)
     user_path = pushed_file_for_user(pushed_dir, tg_id, username)
+    hash_path = pushed_hashes_file(pushed_dir, chat_id)
     lock_path = _save_lock_path(pushed_dir, name="pushed")
     for attempt in range(3):
         try:
@@ -415,39 +621,170 @@ def claim_push_slot(
                 chat_path_existed = chat_path.exists()
                 chat_ids = _ensure_chat_ledger_locked(pushed_dir, chat_id)
                 user_ids = _read_int_set_strict(user_path)
+                hash_map = _read_hash_map_strict(hash_path)
+                if item_id in chat_ids or item_id in user_ids:
+                    return True, True
+                entry = hash_map.get(norm_hash)
+                if entry is None:
+                    return False, False
+                orig_id, _is_pending, _ts = _parse_hash_entry(entry)
+                # Dangling hash whose owner is no longer in chat_ids (e.g.
+                # interrupted rollback): never treat as delivered; let
+                # claim_push_slot heal and claim cleanly.
+                if orig_id not in chat_ids:
+                    return False, False
+                if _is_active_pending_hash(entry):
+                    log.info(
+                        "Content hash %s is currently in-flight for id=%d; "
+                        "deferring id=%d for @%s to next scan (chat=%s)",
+                        norm_hash[:16], orig_id, item_id, username, chat_id,
+                    )
+                    return True, False
+                _record_id_pair_locked(
+                    chat_path,
+                    user_path,
+                    chat_path_existed=chat_path_existed,
+                    chat_ids=chat_ids,
+                    user_ids=user_ids,
+                    item_id=item_id,
+                )
+                log.info(
+                    "Duplicate content skipped for @%s: id=%d matches "
+                    "already-pushed id=%d (sha256=%s, chat=%s)",
+                    username, item_id, orig_id, norm_hash[:16], chat_id,
+                )
+                return True, True
+        except Timeout:
+            if attempt < 2:
+                time.sleep(2)
+            else:
+                raise StateWriteError(
+                    f"Timeout checking duplicate content for id={item_id} "
+                    f"@{username} after 3 attempts (lock: {lock_path})"
+                )
+
+
+def claim_push_slot(
+    pushed_dir: Path,
+    chat_id: str,
+    tg_id: str,
+    username: str,
+    item_id: int,
+    *,
+    content_hash: str | None = None,
+) -> bool:
+    """Atomically claim ``item_id`` (and optional ``content_hash``) under .pushed.lock.
+
+    Crash-safe write order: ``pushed_hashes`` (pending) → ``pushed_chat`` →
+    ``pushed_ids``. If the process hard-crashes after writing ``pushed_hashes``
+    but before ``pushed_chat``, the hash entry's owner is absent from
+    ``pushed_chat`` and is self-healed as dangling on the next attempt; if it
+    crashes after ``pushed_chat``, both the ID and its content hash are already
+    recorded so neither ID nor re-uploaded bytes can duplicate.
+
+    When ``content_hash`` matches an existing entry whose owner is in
+    ``pushed_chat``:
+    - If the owner's hash entry is committed (or stale pending), ``item_id`` is
+      retired into both ID ledgers and ``False`` is returned (0 POSTs).
+    - If the owner's hash entry is actively ``pending`` (in-flight upload),
+      ``False`` is returned WITHOUT retiring ``item_id`` so an owner rollback
+      leaves ``item_id`` free to deliver on the next scan.
+    - If the hash entry's owner is absent from ``pushed_chat`` (dangling
+      rollback residue), the stale hash is healed and claimed for ``item_id``.
+
+    Fail-closed: ``StateReadError`` when any existing ledger is corrupt;
+    ``StateWriteError`` on lock timeout or disk failure. Never swallows.
+    """
+    norm_hash = (
+        _normalize_content_hash(content_hash)
+        if content_hash is not None
+        else None
+    )
+    chat_path = pushed_chat_file(pushed_dir, chat_id)
+    user_path = pushed_file_for_user(pushed_dir, tg_id, username)
+    hash_path = pushed_hashes_file(pushed_dir, chat_id)
+    lock_path = _save_lock_path(pushed_dir, name="pushed")
+    for attempt in range(3):
+        try:
+            with FileLock(str(lock_path), timeout=10):
+                chat_path_existed = chat_path.exists()
+                hash_path_existed = hash_path.exists()
+                chat_ids = _ensure_chat_ledger_locked(pushed_dir, chat_id)
+                user_ids = _read_int_set_strict(user_path)
+                hash_map = (
+                    _read_hash_map_strict(hash_path)
+                    if norm_hash is not None
+                    else None
+                )
                 if item_id in chat_ids or item_id in user_ids:
                     return False
-                _atomic_write(
-                    chat_path, json.dumps(sorted(chat_ids | {item_id}), indent=2)
-                )
-                try:
+                if norm_hash is not None and hash_map is not None and norm_hash in hash_map:
+                    entry = hash_map[norm_hash]
+                    orig_id, _is_pending, _ts = _parse_hash_entry(entry)
+                    if orig_id in chat_ids:
+                        if _is_active_pending_hash(entry):
+                            log.info(
+                                "Content hash %s is currently in-flight for id=%d; "
+                                "deferring id=%d for @%s to next scan (chat=%s)",
+                                norm_hash[:16], orig_id, item_id, username, chat_id,
+                            )
+                            return False
+                        _record_id_pair_locked(
+                            chat_path,
+                            user_path,
+                            chat_path_existed=chat_path_existed,
+                            chat_ids=chat_ids,
+                            user_ids=user_ids,
+                            item_id=item_id,
+                        )
+                        log.info(
+                            "Duplicate content skipped for @%s: id=%d matches "
+                            "already-pushed id=%d (sha256=%s, chat=%s)",
+                            username, item_id, orig_id, norm_hash[:16], chat_id,
+                        )
+                        return False
+                    # Owner absent from chat_ids: dangling rollback residue —
+                    # self-heal by overwriting with this new claim below.
+                    log.warning(
+                        "Healing dangling content hash %s (former owner id=%d "
+                        "not in chat ledger) for id=%d @%s",
+                        norm_hash[:16], orig_id, item_id, username,
+                    )
+
+                prev_hash_text: str | None = None
+                wrote_hash = False
+                if norm_hash is not None and hash_map is not None:
+                    prev_hash_text = (
+                        json.dumps(hash_map, indent=2, sort_keys=True)
+                        if hash_path_existed
+                        else None
+                    )
+                    new_hashes = dict(hash_map)
+                    new_hashes[norm_hash] = {
+                        "id": item_id,
+                        "pending": True,
+                        "ts": time.time(),
+                    }
                     _atomic_write(
-                        user_path, json.dumps(sorted(user_ids | {item_id}), indent=2)
+                        hash_path,
+                        json.dumps(new_hashes, indent=2, sort_keys=True),
+                    )
+                    wrote_hash = True
+                try:
+                    _record_id_pair_locked(
+                        chat_path,
+                        user_path,
+                        chat_path_existed=chat_path_existed,
+                        chat_ids=chat_ids,
+                        user_ids=user_ids,
+                        item_id=item_id,
                     )
                 except StateWriteError:
-                    # Keep the two ledgers consistent: undo the chat claim so
-                    # a retry (after the write error heals) is not refused.
-                    # Restore the pre-claim on-disk state exactly: delete the
-                    # file when the claim created it, rewrite it otherwise.
-                    if not chat_path_existed:
-                        try:
-                            chat_path.unlink(missing_ok=True)
-                        except OSError as revert_err:
-                            log.error(
-                                "Could not remove chat-ledger claim file for id=%s "
-                                "after user-ledger write failure: %s",
-                                item_id, revert_err,
-                            )
-                    else:
-                        try:
-                            _atomic_write(
-                                chat_path, json.dumps(sorted(chat_ids), indent=2)
-                            )
-                        except StateWriteError as revert_err:
-                            log.error(
-                                "Could not revert chat-ledger claim for id=%s after "
-                                "user-ledger write failure: %s", item_id, revert_err,
-                            )
+                    if wrote_hash:
+                        _revert_file_state(
+                            hash_path, hash_path_existed, prev_hash_text,
+                            label=f"content-hash claim for id={item_id}",
+                        )
                     raise
                 return True
         except Timeout:
@@ -460,61 +797,138 @@ def claim_push_slot(
                 )
 
 
+def commit_push_slot_hash(
+    pushed_dir: Path,
+    chat_id: str,
+    item_id: int,
+    content_hash: str,
+) -> None:
+    """Promote an in-flight pending content hash owned by ``item_id`` to committed.
+
+    Called after a terminal non-rollback outcome (``DELIVERED_OK``,
+    ``REJECTED_PERMANENT``, or ``UNCERTAIN_NO_ROLLBACK``) so future duplicates
+    retire immediately instead of waiting for the pending grace window.
+    No-op if already committed or owned by another ID.
+    """
+    norm_hash = _normalize_content_hash(content_hash)
+    hash_path = pushed_hashes_file(pushed_dir, chat_id)
+    lock_path = _save_lock_path(pushed_dir, name="pushed")
+    for attempt in range(3):
+        try:
+            with FileLock(str(lock_path), timeout=10):
+                hash_map = _read_hash_map_strict(hash_path)
+                entry = hash_map.get(norm_hash)
+                if entry is None:
+                    return
+                owner_id, is_pending, _ts = _parse_hash_entry(entry)
+                if owner_id != item_id or not is_pending:
+                    return
+                new_hashes = dict(hash_map)
+                new_hashes[norm_hash] = item_id
+                _atomic_write(
+                    hash_path,
+                    json.dumps(new_hashes, indent=2, sort_keys=True),
+                )
+                return
+        except Timeout:
+            if attempt < 2:
+                time.sleep(2)
+            else:
+                raise StateWriteError(
+                    f"Timeout committing content hash for id={item_id} "
+                    f"chat={chat_id} after 3 attempts (lock: {lock_path})"
+                )
+
+
 def rollback_push_slot(
     pushed_dir: Path,
     chat_id: str,
     tg_id: str,
     username: str,
     item_id: int,
+    *,
+    content_hash: str | None = None,
 ) -> None:
-    """Remove ``item_id`` from both ledgers under .pushed.lock.
+    """Remove owned ``content_hash`` and ``item_id`` from ledgers under .pushed.lock.
 
-    Delta-write only: BOTH ledgers are read first (fail-closed: a corrupt
-    ledger aborts the whole rollback WITHOUT having touched the other one),
-    then each on-disk set ``discard``es the ID and is written back —
-    concurrent claims of OTHER IDs made after this item's claim are never
-    clobbered. Used when the send provably never reached Telegram (connect
-    failure, pre-flight 429 with no text notice).
+    Crash-safe delete order: ``pushed_hashes`` FIRST → ``pushed_ids`` →
+    ``pushed_chat``. Deleting the hash first guarantees a hard crash mid-
+    rollback can NEVER leave a dangling hash whose owner was already erased
+    from the ID ledgers. Delta-write only: ALL required ledgers are read first
+    (fail-closed), a ``content_hash`` entry is removed ONLY if owned by
+    ``item_id``, and sibling write failures restore earlier writes symmetrically.
     """
+    norm_hash = (
+        _normalize_content_hash(content_hash)
+        if content_hash is not None
+        else None
+    )
     chat_path = pushed_chat_file(pushed_dir, chat_id)
     user_path = pushed_file_for_user(pushed_dir, tg_id, username)
+    hash_path = pushed_hashes_file(pushed_dir, chat_id)
     lock_path = _save_lock_path(pushed_dir, name="pushed")
     for attempt in range(3):
         try:
             with FileLock(str(lock_path), timeout=10):
-                # Read BOTH ledgers before writing anything: if the user
-                # ledger is corrupt we must not have already rewritten the
-                # chat ledger (that would violate "corrupt → don't touch
-                # disk" and leave the two ledgers split).
                 chat_ids = _ensure_chat_ledger_locked(pushed_dir, chat_id)
                 user_ids = _read_int_set_strict(user_path)
-                prev_chat = set(chat_ids)
-                if item_id in chat_ids:
-                    chat_ids.discard(item_id)
+                hash_map = (
+                    _read_hash_map_strict(hash_path)
+                    if norm_hash is not None
+                    else None
+                )
+                drop_chat = item_id in chat_ids
+                drop_user = item_id in user_ids
+                drop_hash = (
+                    norm_hash is not None
+                    and hash_map is not None
+                    and norm_hash in hash_map
+                    and _parse_hash_entry(hash_map[norm_hash])[0] == item_id
+                )
+                prev_hash_text = (
+                    json.dumps(hash_map, indent=2, sort_keys=True)
+                    if drop_hash and hash_map is not None
+                    else None
+                )
+                prev_user_text = (
+                    json.dumps(sorted(user_ids), indent=2) if drop_user else None
+                )
+                if drop_hash and hash_map is not None and norm_hash is not None:
+                    new_hashes = dict(hash_map)
+                    new_hashes.pop(norm_hash, None)
                     _atomic_write(
-                        chat_path, json.dumps(sorted(chat_ids), indent=2)
+                        hash_path,
+                        json.dumps(new_hashes, indent=2, sort_keys=True),
                     )
                 try:
-                    if item_id in user_ids:
+                    if drop_user:
                         user_ids.discard(item_id)
                         _atomic_write(
                             user_path, json.dumps(sorted(user_ids), indent=2)
                         )
                 except StateWriteError:
-                    # Symmetric to claim_push_slot: if the second ledger
-                    # write fails, restore the chat ledger to its pre-
-                    # rollback set so the two ledgers never split
-                    # (chat would say "free" while user still holds it).
-                    # Delta-write keeps concurrent other-ID claims intact.
-                    try:
-                        _atomic_write(
-                            chat_path, json.dumps(sorted(prev_chat), indent=2)
+                    if drop_hash:
+                        _revert_file_state(
+                            hash_path, True, prev_hash_text,
+                            label=f"content-hash rollback for id={item_id}",
                         )
-                    except StateWriteError as revert_err:
-                        log.error(
-                            "Could not restore chat-ledger rollback for "
-                            "id=%s after user-ledger write failure: %s",
-                            item_id, revert_err,
+                    raise
+                try:
+                    if drop_chat:
+                        chat_ids.discard(item_id)
+                        _atomic_write(
+                            chat_path, json.dumps(sorted(chat_ids), indent=2)
+                        )
+                except StateWriteError:
+                    if drop_user:
+                        _revert_file_state(
+                            user_path, True, prev_user_text,
+                            label=f"user-ledger rollback for id={item_id}",
+                        )
+                    if drop_hash:
+                        _revert_file_state(
+                            hash_path, True, prev_hash_text,
+                            label=f"content-hash rollback for id={item_id}",
                         )
                     raise
                 return
@@ -524,6 +938,120 @@ def rollback_push_slot(
             else:
                 raise StateWriteError(
                     f"Timeout rolling back push slot id={item_id} for @{username} "
+                    f"after 3 attempts (lock: {lock_path})"
+                )
+
+
+def backfill_pushed_hashes_from_downloads(
+    pushed_dir: Path,
+    chat_id: str,
+    output_dir: Path,
+) -> tuple[int, int]:
+    """Seed ``pushed_hashes_{chat_id}.json`` from already-pushed cached media.
+
+    Only non-empty regular image files directly in ``output_dir`` and video
+    files directly in ``output_dir/videos/`` whose ASCII integer stem is in
+    ``pushed_chat_{chat_id}.json`` are hashed (at most one file per ``item_id``).
+    Hashing runs OUTSIDE ``.pushed.lock``; before writing under ``.pushed.lock``,
+    ``pushed_chat`` is re-read so any ID rolled back during hashing is skipped.
+    Existing hash mappings are never overwritten, and on duplicate cached files
+    the earliest ``item_id`` wins. Returns ``(scanned_count, added_count)``.
+    """
+    chat_ids = load_chat_pushed_ids(pushed_dir, chat_id)
+    if not output_dir.exists() or not chat_ids:
+        return 0, 0
+
+    resolved_root = output_dir.resolve()
+    by_item_id: dict[int, Path] = {}
+    scan_specs: list[tuple[Path, frozenset[str]]] = [
+        (output_dir, _BACKFILL_IMAGE_EXTS),
+    ]
+    videos_dir = output_dir / "videos"
+    if videos_dir.is_dir() and not videos_dir.is_symlink():
+        scan_specs.append((videos_dir, _BACKFILL_VIDEO_EXTS))
+
+    for directory, allowed_exts in scan_specs:
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name)
+        except OSError as e:
+            raise StateWriteError(
+                f"Cannot list cache directory {directory} for hash backfill: {e}"
+            ) from e
+        for fpath in entries:
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            if fpath.suffix.lower() not in allowed_exts:
+                continue
+            if not (fpath.stem.isascii() and fpath.stem.isdigit()):
+                continue
+            item_id = int(fpath.stem)
+            if item_id not in chat_ids or item_id in by_item_id:
+                continue
+            try:
+                if not fpath.resolve().is_relative_to(resolved_root):
+                    continue
+                if fpath.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            by_item_id[item_id] = fpath
+
+    computed: dict[str, list[int]] = {}
+    scanned = 0
+    for item_id in sorted(by_item_id):
+        fpath = by_item_id[item_id]
+        try:
+            digest = compute_file_sha256(fpath)
+        except OSError as e:
+            log.warning("Could not hash %s during backfill: %s", fpath.name, e)
+            continue
+        scanned += 1
+        computed.setdefault(digest, []).append(item_id)
+
+    if not computed:
+        return scanned, 0
+
+    hash_path = pushed_hashes_file(pushed_dir, chat_id)
+    lock_path = _save_lock_path(pushed_dir, name="pushed")
+    for attempt in range(3):
+        try:
+            with FileLock(str(lock_path), timeout=10):
+                # Re-read authoritative chat ledger under the lock so:
+                # 1) an ID rolled back while hashing is skipped (falling back
+                #    to the next live ID sharing the same digest, if any);
+                # 2) a dangling entry whose recorded owner is absent from
+                #    live_chat_ids (e.g. crash between hash & chat rename in
+                #    claim_push_slot) is healed with the live pushed owner.
+                live_chat_ids = _ensure_chat_ledger_locked(pushed_dir, chat_id)
+                existing = _read_hash_map_strict(hash_path)
+                merged = dict(existing)
+                added = 0
+                for digest, item_ids in computed.items():
+                    live_owner = next(
+                        (iid for iid in item_ids if iid in live_chat_ids),
+                        None,
+                    )
+                    if live_owner is None:
+                        continue
+                    cur_entry = merged.get(digest)
+                    if cur_entry is not None:
+                        cur_owner = _parse_hash_entry(cur_entry)[0]
+                        if cur_owner in live_chat_ids:
+                            continue
+                    merged[digest] = live_owner
+                    added += 1
+                if added > 0:
+                    _atomic_write(
+                        hash_path,
+                        json.dumps(merged, indent=2, sort_keys=True),
+                    )
+                return scanned, added
+        except Timeout:
+            if attempt < 2:
+                time.sleep(2)
+            else:
+                raise StateWriteError(
+                    f"Timeout backfilling content hashes for chat {chat_id} "
                     f"after 3 attempts (lock: {lock_path})"
                 )
 
