@@ -12,6 +12,9 @@ from state_store import (
     StateWriteError,
 )
 from state_store import (
+    commit_push_slot_hash as _default_commit_push_slot_hash,
+)
+from state_store import (
     record_push_history as _default_record_push_history,
 )
 from state_store import (
@@ -179,10 +182,24 @@ def _finalize_send_outcome(
     pushed_dir: Path | None,
     tg_id: str | None,
     chat_id: str | None = None,
+    content_hash: str | None = None,
     mod: ModuleType | None = None,
 ) -> bool:
     """Apply strict at-most-once bookkeeping for a legacy bool|None outcome."""
+    def _commit_hash() -> None:
+        if content_hash is None or pushed_dir is None or not chat_id:
+            return
+        commit_fn = mod_attr(mod, "monitor", "commit_push_slot_hash", _default_commit_push_slot_hash)
+        try:
+            commit_fn(pushed_dir, chat_id, item_id, content_hash)
+        except StateWriteError as e:
+            log.warning(
+                "Could not commit content hash for id=%d @%s: %s",
+                item_id, username, e,
+            )
+
     if outcome is True:
+        _commit_hash()
         _record_push_success(
             item_id, username,
             pushed_ids=pushed_ids, pushed_dir=pushed_dir, tg_id=tg_id, mod=mod,
@@ -194,6 +211,7 @@ def _finalize_send_outcome(
             try:
                 rollback_fn(
                     pushed_dir, chat_id or "", tg_id, username, item_id,
+                    content_hash=content_hash,
                 )
             except StateWriteError as e:
                 log.warning(
@@ -203,6 +221,7 @@ def _finalize_send_outcome(
         if pushed_ids is not None:
             pushed_ids.discard(item_id)
         return False
+    _commit_hash()
     if pushed_ids is not None:
         pushed_ids.add(item_id)
     log.warning(

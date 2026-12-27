@@ -56,10 +56,19 @@ from state_store import (
     claim_push_slot as _default_claim_push_slot,
 )
 from state_store import (
+    commit_push_slot_hash as _default_commit_push_slot_hash,
+)
+from state_store import (
+    compute_file_sha256 as _default_compute_file_sha256,
+)
+from state_store import (
     load_chat_pushed_ids as _default_load_chat_pushed_ids,
 )
 from state_store import (
     load_pushed_ids as _default_load_pushed_ids,
+)
+from state_store import (
+    retire_duplicate_content_if_seen as _default_retire_duplicate_content_if_seen,
 )
 from state_store import (
     rollback_backlog_truncation_alert as _default_rollback_backlog_truncation_alert,
@@ -130,6 +139,11 @@ def process_and_push(
     drop_empty_fn = mod_attr(mod, "monitor", "_drop_empty_files", _drop_empty_files)
     clip_fn = mod_attr(mod, "monitor", "_clip", _clip)
     claim_slot_fn = mod_attr(mod, "monitor", "claim_push_slot", _default_claim_push_slot)
+    commit_hash_fn = mod_attr(mod, "monitor", "commit_push_slot_hash", _default_commit_push_slot_hash)
+    hash_file_fn = mod_attr(mod, "monitor", "compute_file_sha256", _default_compute_file_sha256)
+    retire_dup_fn = mod_attr(
+        mod, "monitor", "retire_duplicate_content_if_seen", _default_retire_duplicate_content_if_seen,
+    )
     rollback_slot_fn = mod_attr(mod, "monitor", "rollback_push_slot", _default_rollback_push_slot)
     send_outcome_fn = mod_attr(mod, "monitor", "send_media_outcome", _default_send_media_outcome)
     record_success_fn = mod_attr(mod, "monitor", "_record_push_success", _default_record_push_success)
@@ -141,6 +155,50 @@ def process_and_push(
     def _send(text: str, files: list[Path] | None) -> bool:
         files = drop_empty_fn(files)
         text = clip_fn(text, TELEGRAM_CAPTION_BUDGET if files else TELEGRAM_TEXT_BUDGET)
+        # Compute raw-file SHA-256 BEFORE compression so compression settings
+        # never change content identity and duplicate re-uploads skip expensive
+        # ffmpeg/Pillow compression. Only existing files are hashed (keeps
+        # unit-test download stubs without on-disk files compatible, matching
+        # prepare_media_for_upload's valid_files filter).
+        content_hash: str | None = None
+        if stateful and files:
+            existing_files = [fp for fp in files if fp.exists()]
+            if existing_files:
+                try:
+                    content_hash = hash_file_fn(existing_files[0])
+                except OSError as e:
+                    log.error(
+                        "Could not hash media %s for id=%d @%s (%s); "
+                        "skipping item this scan (no claim taken)",
+                        existing_files[0].name, item_id, username, e,
+                    )
+                    return False
+
+        # Early atomic duplicate check before expensive compression: if this
+        # exact raw content was already pushed to chat_id, retire item_id now
+        # and skip prepare_media_for_upload completely. Does NOT claim a new
+        # slot when unseen (no lock held or slot consumed during compression).
+        if stateful and content_hash is not None:
+            if pushed_ids is not None and item_id in pushed_ids:
+                return False
+            try:
+                should_skip, retired = retire_dup_fn(
+                    pushed_dir, chat_id, tg_id, username, item_id, content_hash,
+                )
+                if should_skip:
+                    if retired and pushed_ids is not None:
+                        pushed_ids.add(item_id)
+                    return False
+            except StateReadError:
+                raise
+            except StateWriteError as e:
+                log.error(
+                    "Cannot check/retire duplicate content for id=%d @%s (%s); "
+                    "skipping with NO send (fail-closed)",
+                    item_id, username, e,
+                )
+                return False
+
         prepared = None
         if files:
             try:
@@ -160,6 +218,7 @@ def process_and_push(
                 try:
                     claimed = claim_slot_fn(
                         pushed_dir, chat_id, tg_id, username, item_id,
+                        content_hash=content_hash,
                     )
                 except StateReadError:
                     raise
@@ -171,11 +230,12 @@ def process_and_push(
                     )
                     return False
                 if not claimed:
-                    if pushed_ids is not None:
-                        pushed_ids.add(item_id)
+                    # Already pushed by an earlier scan, track, subscriber, or
+                    # duplicate content hash (or deferred while an identical
+                    # hash is actively in-flight; disk ledger governs next scan).
                     log.info(
-                        "id=%d for @%s already claimed for chat %s; "
-                        "skipping send", item_id, username, chat_id,
+                        "id=%d for @%s already claimed/duplicate/in-flight for "
+                        "chat %s; skipping send", item_id, username, chat_id,
                     )
                     return False
             if shutdown_flag():
@@ -183,6 +243,7 @@ def process_and_push(
                     try:
                         rollback_slot_fn(
                             pushed_dir, chat_id, tg_id, username, item_id,
+                            content_hash=content_hash,
                         )
                     except StateWriteError as e:
                         log.error(
@@ -199,7 +260,20 @@ def process_and_push(
                 for artifact in prepared.artifacts:
                     cleanup_art_fn(artifact)
 
+        def _best_effort_commit_hash() -> None:
+            if not (claimed and content_hash is not None and pushed_dir is not None):
+                return
+            try:
+                commit_hash_fn(pushed_dir, chat_id, item_id, content_hash)
+            except StateWriteError as e:
+                log.warning(
+                    "Could not commit content hash for id=%d @%s (%s); "
+                    "pending claim remains protective on disk",
+                    item_id, username, e,
+                )
+
         if outcome is SendOutcome.DELIVERED_OK:
+            _best_effort_commit_hash()
             record_success_fn(
                 item_id, username,
                 pushed_ids=pushed_ids, pushed_dir=pushed_dir, tg_id=tg_id,
@@ -208,7 +282,10 @@ def process_and_push(
         if outcome is SendOutcome.DEFINITELY_NOT_SENT:
             if claimed:
                 try:
-                    rollback_slot_fn(pushed_dir, chat_id, tg_id, username, item_id)
+                    rollback_slot_fn(
+                        pushed_dir, chat_id, tg_id, username, item_id,
+                        content_hash=content_hash,
+                    )
                 except StateWriteError as e:
                     log.error(
                         "Rollback of push slot failed for id=%d @%s: %s",
@@ -222,6 +299,7 @@ def process_and_push(
                 item_id, username,
             )
             return False
+        _best_effort_commit_hash()
         if pushed_ids is not None:
             pushed_ids.add(item_id)
         log.warning(
